@@ -79,9 +79,10 @@ dbdesk-studio --uri "postgresql://user:pass@localhost:5432/mydb"
 ```
 --uri <connection-string>  Database connection URI (opens directly to connection)
                            Supports: postgresql://, postgres://, mysql://
+--backend-host <host>      Interface the backend binds to (default: 127.0.0.1, or $HOST)
 --backend-port <port>      Backend server port (default: 6789)
 --frontend-port <port>     Frontend server port (default: 9876)
---backend-url <url>        Backend URL for frontend (default: http://localhost:6789)
+--backend-url <url>        Backend URL for frontend (default: http://<backend-host>:<backend-port>)
 --help, -h                 Show help message
 ```
 
