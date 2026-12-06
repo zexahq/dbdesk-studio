@@ -8,13 +8,19 @@ const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
 
 interface Config {
+  backendHost: string
   backendPort: number
   frontendPort: number
   backendUrl: string
   uri?: string
 }
 
+// The CLI's frontend proxies /api to the backend, so the backend only needs to
+// be reachable locally. HOST (if set) or --backend-host overrides this.
+const DEFAULT_BACKEND_HOST = '127.0.0.1'
+
 const DEFAULT_CONFIG: Config = {
+  backendHost: process.env.HOST || DEFAULT_BACKEND_HOST,
   backendPort: 6789,
   frontendPort: 9876,
   backendUrl: 'http://localhost:6789',
@@ -26,7 +32,11 @@ function parseArgs() {
   const config = { ...DEFAULT_CONFIG }
 
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--backend-port') {
+    if (args[i] === '--backend-host') {
+      const host = args[i + 1]
+      if (host) config.backendHost = host
+      i++
+    } else if (args[i] === '--backend-port') {
       const port = args[i + 1]
       if (port) config.backendPort = parseInt(port, 10)
       i++
@@ -68,9 +78,17 @@ function printHelp() {
   Options:
     --uri <connection-string>  Database connection URI (opens directly to connection)
                                Supports: postgresql://, postgres://
+    --backend-host <host>      Interface the backend binds to (default: 127.0.0.1,
+                               or $HOST; use 0.0.0.0 to expose it on all interfaces)
     --backend-port <port>      Backend server port (default: 6789)
     --frontend-port <port>     Frontend server port (default: 9876)
-    --backend-url <url>        Backend URL for frontend (default: http://localhost:6789)
+    --backend-url <url>        Backend URL for frontend (default: http://<backend-host>:<backend-port>)
+
+  Environment:
+    DBDESK_AUTH_TOKEN          Require this shared secret on backend requests; the
+                               CLI frontend proxy adds it automatically
+    DBDESK_PERSIST_PASSWORDS   Set to "false" to keep passwords in memory only
+    STORAGE_PATH               Directory for saved connections and workspaces
     --help, -h                 Show this help message
 
   Examples:
@@ -128,12 +146,14 @@ function startBackend(config: Config): Promise<void> {
     const serverPath = getServerPath()
     const useTs = serverPath.endsWith('.ts')
 
-    const args = useTs ? [serverPath] : []
+    // Both node and tsx take the entry file as their first argument.
+    const args = [serverPath]
     const cmd = useTs ? 'tsx' : 'node'
 
     const env = {
       ...process.env,
       PORT: String(config.backendPort),
+      HOST: config.backendHost,
       NODE_ENV: process.env.NODE_ENV || 'production'
     }
 
@@ -169,13 +189,18 @@ const { URL } = require('url');
 const distPath = '${webDistPath}';
 const port = ${config.frontendPort};
 const backendUrl = ${JSON.stringify(config.backendUrl)};
+const authToken = process.env.DBDESK_AUTH_TOKEN || '';
 
 function proxyApiRequest(req, res) {
   const target = new URL(req.url || '/', backendUrl);
   const transport = target.protocol === 'https:' ? https : http;
   const proxy = transport.request(target, {
     method: req.method,
-    headers: { ...req.headers, host: target.host }
+    headers: {
+      ...req.headers,
+      host: target.host,
+      ...(authToken ? { authorization: 'Bearer ' + authToken } : {})
+    }
   }, (backendResponse) => {
     res.writeHead(backendResponse.statusCode || 502, backendResponse.headers);
     backendResponse.pipe(res);
@@ -229,6 +254,7 @@ server.listen(port, () => {});
 `
 
     const frontendServer = spawn('node', ['-e', serverScript], {
+      env: process.env,
       stdio: 'inherit'
     })
 
@@ -243,14 +269,21 @@ server.listen(port, () => {});
   })
 }
 
+function toConnectHost(host: string): string {
+  if (host === '0.0.0.0' || host === '::' || host === '') return '127.0.0.1'
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+}
+
 async function main() {
   const parsedConfig = parseArgs()
   const config = {
     ...parsedConfig,
     // Keep the default frontend proxy aligned with --backend-port.
+    // localhost may resolve to ::1 while the backend binds 127.0.0.1, so the
+    // default URL targets the bind host directly.
     backendUrl:
       parsedConfig.backendUrl === DEFAULT_CONFIG.backendUrl
-        ? `http://localhost:${parsedConfig.backendPort}`
+        ? `http://${toConnectHost(parsedConfig.backendHost)}:${parsedConfig.backendPort}`
         : parsedConfig.backendUrl
   }
 
@@ -291,7 +324,8 @@ async function createConnectionFromUri(uri: string, backendUrl: string): Promise
   const response = await fetch(`${backendUrl.replace(/\/$/, '')}/api/connections/from-uri`, {
     method: 'POST',
     headers: {
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      ...(process.env.DBDESK_AUTH_TOKEN ? { Authorization: `Bearer ${process.env.DBDESK_AUTH_TOKEN}` } : {})
     },
     body: JSON.stringify({ uri })
   })
