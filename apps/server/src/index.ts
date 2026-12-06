@@ -16,7 +16,8 @@ import type {
 import cors from 'cors'
 import express, { type Application, type NextFunction, type Request, type Response } from 'express'
 import { adapterRegistry, listRegisteredAdapters } from './adapters'
-import { connectionManager } from './connectionManager'
+import { env } from '@dbdesk-studio/env/server'
+import { ConnectionManager, connectionManager } from './connectionManager'
 import {
   deleteDashboard,
   exportDashboards,
@@ -25,10 +26,18 @@ import {
   saveDashboard
 } from './dashboard-storage'
 import { deleteQuery, loadQueries, saveQuery, updateQuery } from './saved-queries-storage'
-import { deleteProfile, getProfile, loadProfiles, saveProfile } from './storage'
+import {
+  deleteProfile,
+  getProfile,
+  isPasswordRequired,
+  loadProfiles,
+  saveProfile,
+  scrubPersistedPasswords
+} from './storage'
+import { createAuthMiddleware, mergeSecrets, redactProfile } from './security'
 import { getProjectId } from './project-scope'
 import { translatePsqlMetaCommand } from './lib/psql-meta'
-import { ValidationError } from './utils/errors'
+import { BaseAppError, ValidationError } from './utils/errors'
 import { getRouteParam, validateConnectionUri } from './utils/validation'
 import { deleteWorkspace, loadWorkspace, saveWorkspace } from './workspace-storage'
 
@@ -40,7 +49,25 @@ function generateUUID(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 }
 
+/**
+ * Raised when DBDESK_PERSIST_PASSWORDS=false dropped a profile's password (for
+ * example after a server restart). Clients should ask for the password and
+ * retry `POST /api/connections/:id/connect` with `{ "password": "..." }`.
+ */
+class PasswordRequiredError extends BaseAppError {
+  readonly status = 409
+  readonly code = 'PASSWORD_REQUIRED'
+  constructor() {
+    super(
+      'Password required: this connection\'s password is not stored on the server. Provide the password and connect again.'
+    )
+  }
+}
+
 async function connectProfile(profile: ConnectionProfile, projectId?: string): Promise<void> {
+  if (isPasswordRequired(profile) && !connectionManager.isConnected(profile.id)) {
+    throw new PasswordRequiredError()
+  }
   await connectionManager.createConnection(profile.id, profile.type, profile.options)
   profile.lastConnectedAt = new Date()
   await saveProfile(profile, projectId)
@@ -50,6 +77,11 @@ const app: Application = express()
 
 // Get port from environment or default to 6789
 const PORT = parseInt(process.env.PORT || '6789', 10)
+
+// Interface to bind. Unset keeps the historical behaviour (all interfaces) for
+// Docker users; set HOST=127.0.0.1 when a reverse proxy on the same machine
+// fronts Studio so the API is not reachable from other hosts.
+const HOST = env.HOST
 
 // Get frontend URL from environment for CORS
 const CORS_ORIGIN = process.env.CORS_ORIGIN || [
@@ -64,6 +96,10 @@ app.use(cors({
   origin: CORS_ORIGIN,
   credentials: true
 }))
+
+// Optional shared-secret auth (DBDESK_AUTH_TOKEN). Runs after CORS so
+// preflight requests still succeed; GET /health stays public for probes.
+app.use(createAuthMiddleware(env.DBDESK_AUTH_TOKEN))
 
 app.use(express.json())
 
@@ -101,7 +137,9 @@ app.get('/api/adapters', (_req: Request, res: Response) => {
 app.use('/api/connections/:connectionId', async (req: Request, res: Response, next: NextFunction) => {
   try {
     // `/from-uri` is a sibling collection route, not a connection id.
-    if (req.path === '/from-uri') {
+    // Inside this mount `req.path` is relative to `:connectionId`, so check the
+    // parameter itself.
+    if (req.params.connectionId === 'from-uri' && req.method === 'POST') {
       next()
       return
     }
@@ -119,7 +157,7 @@ app.use('/api/connections/:connectionId', async (req: Request, res: Response, ne
 
 app.get('/api/connections', async (req: Request, res: Response) => {
   const profiles = await loadProfiles(getProjectId(req))
-  res.json(profiles)
+  res.json(profiles.map(redactProfile))
 })
 
 app.post('/api/connections', async (req: Request, res: Response, next: NextFunction) => {
@@ -153,7 +191,7 @@ app.post('/api/connections', async (req: Request, res: Response, next: NextFunct
     } as ConnectionProfile
 
     await saveProfile(profile, projectId)
-    res.status(201).json(profile)
+    res.status(201).json(redactProfile(profile))
   } catch (err) {
     next(err)
   }
@@ -203,7 +241,7 @@ app.post('/api/connections/from-uri', async (req: Request, res: Response, next: 
         // Connection failed, but profile is valid — still return it
       }
 
-      res.status(200).json(existingProfile)
+      res.status(200).json(redactProfile(existingProfile))
       return
     }
 
@@ -230,7 +268,7 @@ app.post('/api/connections/from-uri', async (req: Request, res: Response, next: 
       throw connectionError
     }
 
-    res.status(201).json(profile)
+    res.status(201).json(redactProfile(profile))
   } catch (err) {
     next(err)
   }
@@ -248,7 +286,7 @@ app.get(
         return
       }
 
-      res.json(profile)
+      res.json(redactProfile(profile))
     } catch (err) {
       next(err)
     }
@@ -291,10 +329,14 @@ app.put(
         throw new ValidationError(`Adapter "${type}" is not available`)
       }
 
+      // Responses never contain secrets, so an empty/missing password means
+      // "keep the stored one" rather than "clear it".
+      const mergedOptions = mergeSecrets(options, existingProfile.options)
+
       // If connection is active and options changed, we should reconnect
       const isConnected = connectionManager.isConnected(connectionId)
       const optionsChanged =
-        JSON.stringify(existingProfile.options) !== JSON.stringify(options) ||
+        JSON.stringify(existingProfile.options) !== JSON.stringify(mergedOptions) ||
         existingProfile.type !== type
 
       if (isConnected && optionsChanged) {
@@ -305,12 +347,12 @@ app.put(
         ...existingProfile,
         name: name.trim(),
         type,
-        options: options as ConnectionProfile['options'],
+        options: mergedOptions as ConnectionProfile['options'],
         updatedAt: new Date()
       } as ConnectionProfile
 
       await saveProfile(profile, projectId)
-      res.json(profile)
+      res.json(redactProfile(profile))
     } catch (err) {
       next(err)
     }
@@ -338,6 +380,15 @@ app.post(
       if (!profile) {
         res.status(404).json({ error: 'Connection not found' })
         return
+      }
+
+      // Optional: supply the password at connect time (required when
+      // DBDESK_PERSIST_PASSWORDS=false and the server has restarted). It is
+      // persisted or kept in memory according to that setting.
+      const { password } = (req.body ?? {}) as { password?: unknown }
+      if (typeof password === 'string' && password !== '') {
+        ;(profile.options as { password?: string }).password = password
+        delete (profile as { passwordRequired?: boolean }).passwordRequired
       }
 
       await connectProfile(profile, projectId)
@@ -952,12 +1003,30 @@ app.post(
 
 // Error handler middleware (placed after routes so it catches errors)
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof PasswordRequiredError) {
+    res.status(err.status).json({ error: err.message, code: err.code })
+    return
+  }
   console.error('API Error:', err)
   const message = err instanceof Error ? err.message : 'Internal server error'
   res.status(500).json({ error: message })
 })
 
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`)
-  console.log(`http://localhost:${PORT}`)
-})
+// Express 5 passes listen errors (e.g. EADDRINUSE) to this callback.
+const onListening = (error?: Error) => {
+  if (error) {
+    console.error(`Failed to listen on ${HOST ?? 'all interfaces'}:${PORT}:`, error.message)
+    process.exit(1)
+  }
+  console.log(`Server is running on ${HOST ?? 'all interfaces'}, port ${PORT}`)
+  console.log(`http://${HOST && HOST !== '0.0.0.0' && HOST !== '::' ? HOST : 'localhost'}:${PORT}`)
+  if (env.DBDESK_AUTH_TOKEN) console.log('Shared-secret auth enabled (DBDESK_AUTH_TOKEN)')
+  if (!env.DBDESK_PERSIST_PASSWORDS) console.log('Connection passwords are kept in memory only')
+}
+
+scrubPersistedPasswords()
+  .catch((error) => console.error('Failed to scrub persisted passwords:', error))
+  .finally(() => {
+    if (HOST) app.listen(PORT, HOST, onListening)
+    else app.listen(PORT, onListening)
+  })

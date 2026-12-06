@@ -92,11 +92,9 @@ export function PostgresConnectionForm({ connection, onSuccess }: PostgresConnec
     onSubmit: async ({ value }) => {
       const { name, host, port, database, user, password, sslMode } = value
 
-      let finalPassword = password ?? ''
-      if (connection && !finalPassword) {
-        const originalOptions = connection.options as { password?: string }
-        finalPassword = originalOptions.password ?? ''
-      }
+      // The server never returns saved passwords. When editing, an empty
+      // password field means "keep the saved password" (handled server-side).
+      const finalPassword = password ?? ''
 
       const options: DBConnectionOptions = {
         host,
@@ -297,7 +295,11 @@ export function PostgresConnectionForm({ connection, onSuccess }: PostgresConnec
                     value={field.state.value}
                     onBlur={field.handleBlur}
                     onChange={(e) => field.handleChange(e.target.value)}
-                    placeholder="••••••••"
+                    placeholder={
+                      connection && (connection as { hasPassword?: boolean }).hasPassword
+                        ? 'Leave blank to keep saved password'
+                        : '••••••••'
+                    }
                     autoComplete="off"
                     className="pr-10"
                   />
