@@ -210,7 +210,9 @@ export function setupEmbeddedConnectListener(): void {
             port: resolvedPort,
             database: resolvedDatabase,
             user: resolvedUser,
-            password: password || existingProfile.options.password
+            // Saved passwords are never sent to the browser; an empty value
+            // tells the server to keep the stored password.
+            password: password || ''
           })
         : await dbdeskClient.createConnection(displayName, 'postgres', {
             host,

@@ -67,11 +67,38 @@ dbdesk-studio --backend-url http://api.example.com:6789
 Usage: dbdesk-studio [options]
 
 Options:
+  --uri <connection-string> Database connection URI (opens directly to connection)
+  --backend-host <host>     Interface the backend binds to (default: 127.0.0.1, or $HOST)
   --backend-port <port>     Backend server port (default: 6789)
   --frontend-port <port>    Frontend server port (default: 9876)
-  --backend-url <url>       Backend URL for frontend (default: http://localhost:6789)
+  --backend-url <url>       Backend URL for frontend (default: http://<backend-host>:<backend-port>)
   --help, -h               Show this help message
 ```
+
+The CLI's frontend proxies `/api` to the backend, so the backend binds to
+`127.0.0.1` by default. Pass `--backend-host 0.0.0.0` only if something else
+must reach the API directly.
+
+## Server environment variables
+
+These apply to the API server (`apps/server`, the Docker image, and the
+backend started by the CLI). Every security option defaults to the previous
+behaviour, so existing deployments keep working unchanged.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `6789` | API server port. |
+| `HOST` | all interfaces | Interface to bind. **Recommended: `127.0.0.1`** whenever a reverse proxy on the same machine fronts Studio, so the API is not reachable from other hosts or containers. The Docker image leaves it unset so published ports keep working. |
+| `DBDESK_AUTH_TOKEN` | unset (no auth) | Shared secret. When set, every request except `GET /health` must send `Authorization: Bearer <token>` or `X-DBDesk-Token: <token>`; otherwise the server answers `401 {"error":"Unauthorized"}`. Meant to be injected by a reverse proxy or host app, never shipped to browsers. The CLI frontend proxy adds it automatically; the bundled Docker nginx does not. |
+| `DBDESK_PERSIST_PASSWORDS` | `true` | Set to `false` to keep connection passwords in memory only. Profiles are still saved (without the password); after a restart, connecting returns `409 {"code":"PASSWORD_REQUIRED"}` until the password is supplied again. Passwords left on disk by an earlier run are scrubbed at startup. |
+| `STORAGE_PATH` | `~/.config/dbdesk-studio` | Directory for saved connections, workspaces, queries and dashboards. |
+| `CORS_ORIGIN` | localhost dev origins | Allowed browser origin(s) for direct API calls. |
+| `DEFAULT_SSL_MODE` | unset | Default PostgreSQL SSL mode offered by the connection form. |
+
+Saved passwords are never returned by the API: profile responses omit
+`options.password` (and the password inside any stored connection string) and
+include `hasPassword: true` instead. When editing a connection, leave the
+password field empty to keep the saved password.
 
 ## Development
 
